@@ -41,7 +41,7 @@ remembered.
 ## Install
 
 ```sh
-git clone https://github.com/<you>/ac-race-launcher.git
+git clone https://github.com/onepunchconsulting-art/ac-race-launcher.git
 cd ac-race-launcher
 ./install.sh
 ```
