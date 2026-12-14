@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""ac-race-gui: Assetto Corsa configurator that runs BEFORE acs.exe.
+
+Part of ac-race-launcher (MIT). Unofficial; not affiliated with Kunos Simulazioni.
+
+Pick track and car (picture grids), session, conditions (weather, time, temperature,
+AI strength) and assists, then the game starts with exactly that.
+
+Steam (Assetto Corsa → Properties → Launch options):
+    /path/to/ac-race --wrap %command%            (or: … --wrap gamemoderun %command%)
+  Play → this window opens → Start writes the cfg files and runs Steam's command,
+  with AssettoCorsa.exe (stock launcher) swapped for acs.exe.
+  Cancel/close → the game does not start.
+Menu/terminal: ac-race-gui → same window; Start launches the game through Steam and
+  the wrapper then skips the window once (no double picker).
+
+Files written (Proton prefix, Documents/Assetto Corsa/cfg): race.ini, assists.ini.
+Backups: the first write of assists.ini keeps assists.ini.bak-<time>.
+Last choice: ~/.config/ac-race/last.json.   Game logic (content scan, race.ini) is in ac-race.
+"""
+import json, os, re, subprocess, sys, time
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+
+# Reuse ac-race (no .py suffix, so load it explicitly)
+_src = Path(__file__).resolve().with_name("ac-race")
+_spec = spec_from_loader("ac_race", SourceFileLoader("ac_race", str(_src)))
+ac = module_from_spec(_spec)
+_spec.loader.exec_module(ac)
+
+STATE = Path.home() / ".config/ac-race/last.json"
+SKIP_ONCE = Path.home() / ".cache/ac-race/skip-once"   # set by menu launch, read by --wrap
+
+
+def find_icon():
+    """Steam's own game icon if Steam made one (desktop shortcut), largest size first."""
+    icons = sorted((Path.home() / ".local/share/icons/hicolor").glob("*/apps/steam_icon_244210.png"),
+                   key=lambda p: int(p.parts[-3].split("x")[0]) if p.parts[-3][0].isdigit() else 0)
+    return str(icons[-1]) if icons else ""
+
+
+ICON = find_icon()
+
+# Assist presets: (ABS, TC, stability %, auto shift, auto clutch, auto blip, ideal line,
+#                  damage %, fuel rate, tyre wear, tyre blankets, slipstream)
+ASSIST_KEYS = ["ABS", "TRACTION_CONTROL", "STABILITY_CONTROL", "AUTO_SHIFTER", "AUTO_CLUTCH",
+               "AUTO_BLIP", "IDEAL_LINE", "DAMAGE", "FUEL_RATE", "TYRE_WEAR", "TYRE_BLANKETS",
+               "SLIPSTREAM"]
+PRESETS = {  # values mirror the stock launcher's presets (ABS/TC: 0 off, 1 factory, 2 on)
+    "Rookie": [2, 2, 100, 1, 1, 1, 1, 0, 0, 0, 1, 1],
+    "Gamer":  [1, 1, 0, 1, 1, 1, 0, 50, 1, 1, 1, 1],
+    "Pro":    [1, 1, 0, 0, 0, 0, 0, 100, 1, 1, 0, 1],
+}
+
+
+# ---------- Steam wrapper mode (no Qt in this process) ----------
+def wrap(cmd):
+    """Called by Steam with its launch command. Show the window, then exec the game."""
+    if not cmd:
+        sys.exit("--wrap needs Steam's command: ac-race-gui --wrap gamemoderun %command%")
+    fresh = SKIP_ONCE.exists() and time.time() - SKIP_ONCE.stat().st_mtime < 180
+    if fresh:
+        SKIP_ONCE.unlink()                       # choices were just made in the menu window
+    else:
+        # The window runs in a clean child: Steam's LD_PRELOAD/LD_LIBRARY_PATH can break Qt,
+        # but the game itself must keep them (overlay, runtime).
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("LD_PRELOAD", "LD_LIBRARY_PATH") and not k.startswith("QT_")}
+        r = subprocess.run([sys.executable, str(Path(__file__).resolve()), "--pick"], env=env)
+        if r.returncode != 0:
+            sys.exit(0)                          # Cancel: game is not started
+    # stock launcher does not run under Proton here → start the sim directly
+    cmd = [re.sub(r"AssettoCorsa\.exe$", "acs.exe", a, flags=re.I) for a in cmd]
+    os.execvp(cmd[0], cmd)
+
+
+if len(sys.argv) > 1 and sys.argv[1] == "--wrap":
+    wrap(sys.argv[2:])
+
+# ---------- GUI ----------
+from PyQt6.QtCore import QSize, Qt, QTimer
+from PyQt6.QtGui import QColor, QIcon, QPainter, QImageReader, QKeySequence, QPixmap, QShortcut
+from PyQt6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QFormLayout,
+                             QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+                             QListWidgetItem, QPushButton, QRadioButton, QSlider, QSpinBox,
+                             QTabWidget, QVBoxLayout, QWidget)
+
+THUMB = QSize(256, 144)
+
+
+def thumb(path, size=THUMB):
+    """Decode only at thumbnail size (fast for the 1022x574 skin JPEGs)."""
+    r = QImageReader(str(path))
+    if not r.canRead():
+        return QPixmap()
+    s = r.size()
+    s.scale(size, Qt.AspectRatioMode.KeepAspectRatio)
+    r.setScaledSize(s)
+    return QPixmap.fromImage(r.read())
+
+
+def track_preview(key):
+    folder, _, layout = key.partition(":")
+    ui = ac.CONTENT / "tracks" / folder / "ui"
+    return (ui / layout if layout else ui) / "preview.png"
+
+
+def track_icon(key):
+    """Track photo with the layout's map (outline.png) in the corner: layouts of one
+    track share the same photo, the map tells them apart."""
+    pm = thumb(track_preview(key))
+    outline = track_preview(key).with_name("outline.png")
+    if pm.isNull() or not outline.is_file():
+        return pm
+    h = pm.height() * 55 // 100
+    o = thumb(outline, QSize(h, h))
+    p = QPainter(pm)
+    x, y = pm.width() - o.width() - 4, pm.height() - o.height() - 4
+    p.fillRect(x - 3, y - 3, o.width() + 6, o.height() + 6, QColor(0, 0, 0, 150))
+    p.drawPixmap(x, y, o)
+    p.end()
+    return pm
+
+
+def skin_preview(car, skin):
+    return ac.CONTENT / "cars" / car / "skins" / skin / "preview.jpg"
+
+
+def weathers():
+    d = ac.CONTENT / "weather"
+    return sorted(p.name for p in d.iterdir() if p.is_dir()) if d.is_dir() else ["4_mid_clear"]
+
+
+class Grid(QWidget):
+    """Filter box + icon grid. Thumbnails load in small batches so the window opens at once."""
+
+    def __init__(self, items, on_choose):
+        super().__init__()
+        self.filter = QLineEdit(placeholderText="Filter… (type to search)", clearButtonEnabled=True)
+        self.list = QListWidget(viewMode=QListWidget.ViewMode.IconMode, iconSize=THUMB,
+                                resizeMode=QListWidget.ResizeMode.Adjust,
+                                movement=QListWidget.Movement.Static,
+                                uniformItemSizes=True, spacing=6, wordWrap=True)
+        self.list.setGridSize(QSize(THUMB.width() + 16, THUMB.height() + 44))
+        lay = QVBoxLayout(self)
+        lay.addWidget(self.filter)
+        lay.addWidget(self.list)
+        self.pending = []
+        # Placeholder icon at full thumbnail size: with uniformItemSizes the view measures the
+        # first item once, so an item without an icon yet would shrink every tile.
+        blank = QPixmap(THUMB)
+        blank.fill(Qt.GlobalColor.lightGray)
+        for key, label, img in items:
+            it = QListWidgetItem(QIcon(blank), label)
+            it.setData(Qt.ItemDataRole.UserRole, key)
+            it.setToolTip(f"{label}\n{key}")
+            self.list.addItem(it)
+            self.pending.append((it, img))
+        self.filter.textChanged.connect(self.apply_filter)
+        self.list.itemActivated.connect(lambda it: on_choose(it.data(Qt.ItemDataRole.UserRole)))
+        QTimer.singleShot(0, self.load_some)
+
+    def load_some(self):
+        for it, img in self.pending[:12]:
+            it.setIcon(QIcon(img() if callable(img) else thumb(img)))
+        self.pending = self.pending[12:]
+        if self.pending:
+            QTimer.singleShot(0, self.load_some)
+        else:
+            self.list.doItemsLayout()
+
+    def apply_filter(self, text):
+        words = text.lower().split()
+        for i in range(self.list.count()):
+            it = self.list.item(i)
+            hay = (it.text() + " " + it.data(Qt.ItemDataRole.UserRole)).lower()
+            it.setHidden(not all(w in hay for w in words))
+
+    def select(self, key):
+        for i in range(self.list.count()):
+            if self.list.item(i).data(Qt.ItemDataRole.UserRole) == key:
+                self.list.setCurrentRow(i)
+                self.list.scrollToItem(self.list.item(i))
+                return
+
+    def current(self):
+        it = self.list.currentItem()
+        return it.data(Qt.ItemDataRole.UserRole) if it else None
+
+
+class Main(QWidget):
+    def __init__(self, wrapped):
+        super().__init__()
+        self.wrapped = wrapped
+        self.setWindowTitle("AC Race — configurator")
+        self.resize(1180, 840)
+        last = self.load_state()
+
+        self.tracks = ac.tracks()
+        self.pits = {k: p for k, _, p in self.tracks}
+        cars = ac.cars()
+        self.track_grid = Grid([(k, n, lambda k=k: track_icon(k)) for k, n, _ in self.tracks],
+                               lambda k: self.tabs.setCurrentIndex(1))
+        self.car_grid = Grid([(k, n, skin_preview(k, ac.skins(k)[0])) for k, n in cars],
+                             lambda k: self.tabs.setCurrentIndex(2))
+
+        self.tabs = QTabWidget()
+        self.tabs.addTab(self.track_grid, "1  Track")
+        self.tabs.addTab(self.car_grid, "2  Car")
+        self.tabs.addTab(self.session_tab(last), "3  Session")
+        self.tabs.addTab(self.assists_tab(last), "4  Assists")
+
+        self.summary = QLabel()
+        start = QPushButton(QIcon(ICON), "  Start race")
+        start.setIconSize(QSize(32, 32))
+        start.setMinimumHeight(48)
+        start.setDefault(True)
+        start.clicked.connect(self.launch)
+        bar = QHBoxLayout()
+        bar.addWidget(self.summary, 1)
+        bar.addWidget(start)
+        root = QVBoxLayout(self)
+        root.addWidget(self.tabs)
+        root.addLayout(bar)
+
+        self.track_grid.list.currentItemChanged.connect(self.refresh)
+        self.car_grid.list.currentItemChanged.connect(self.car_changed)
+        QShortcut(QKeySequence("Ctrl+Return"), self, activated=self.launch)
+
+        # Restore last choice
+        self.track_grid.select(last.get("track", self.tracks[0][0]))
+        self.car_grid.select(last.get("car", cars[0][0]))
+        if last.get("skin"):
+            self.skin.setCurrentText(last["skin"])
+        self.refresh()
+
+    # --- tabs ---
+    def session_tab(self, last):
+        self.modes = QButtonGroup(self)
+        mode_row = QHBoxLayout()
+        for i, (key, label) in enumerate([("practice", "Practice"), ("hotlap", "Hotlap"),
+                                          ("race", "Race vs AI")]):
+            b = QRadioButton(label)
+            b.setProperty("mode", key)
+            b.setChecked(key == last.get("mode", "practice"))
+            self.modes.addButton(b, i)
+            mode_row.addWidget(b)
+        self.ai = QSpinBox(minimum=1, maximum=23, value=last.get("ai", 9))
+        self.ai_level = QSpinBox(minimum=70, maximum=100, value=last.get("ai_level", 95), suffix=" %")
+        self.laps = QSpinBox(minimum=1, maximum=50, value=last.get("laps", 5))
+        self.weather = QComboBox()
+        self.weather.addItems(weathers())
+        self.weather.setCurrentText(last.get("weather", "4_mid_clear"))
+        # Time of day: AC's SUN_ANGLE = 16° per hour from 13:00 (valid 08:00–18:00)
+        self.tod = QSlider(Qt.Orientation.Horizontal, minimum=16, maximum=36, singleStep=1,
+                           pageStep=2, value=last.get("tod", 28))   # half hours, 28 = 14:00
+        self.tod_lbl = QLabel()
+        tod_row = QHBoxLayout()
+        tod_row.addWidget(self.tod, 1)
+        tod_row.addWidget(self.tod_lbl)
+        self.temp = QSpinBox(minimum=5, maximum=40, value=last.get("temp", 26), suffix=" °C")
+        self.skin = QComboBox()
+        self.skin_img = QLabel(alignment=Qt.AlignmentFlag.AlignCenter)
+        self.skin_img.setMinimumHeight(250)
+
+        w = QWidget()
+        form = QFormLayout(w)
+        form.addRow("Session:", mode_row)
+        form.addRow("Opponents:", self.ai)
+        form.addRow("AI strength:", self.ai_level)
+        form.addRow("Laps:", self.laps)
+        form.addRow("Weather:", self.weather)
+        form.addRow("Time of day:", tod_row)
+        form.addRow("Air temp:", self.temp)
+        form.addRow("Your skin:", self.skin)
+        form.addRow(self.skin_img)
+
+        self.modes.idToggled.connect(lambda *_: self.refresh())
+        self.skin.currentTextChanged.connect(self.skin_changed)
+        for sb in (self.ai, self.laps, self.ai_level, self.temp):
+            sb.valueChanged.connect(self.refresh)
+        self.tod.valueChanged.connect(self.refresh)
+        self.weather.currentTextChanged.connect(self.refresh)
+        return w
+
+    def assists_tab(self, last):
+        vals = dict(zip(ASSIST_KEYS, PRESETS["Gamer"])) | last.get("assists", {})
+        self.assist = {}
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Preset:"))
+        for name in PRESETS:
+            b = QPushButton(name)
+            b.clicked.connect(lambda _, n=name: self.set_assists(dict(zip(ASSIST_KEYS, PRESETS[n]))))
+            row.addWidget(b)
+        row.addStretch()
+        lay.addLayout(row)
+
+        box = QGroupBox("Assists (assists.ini)")
+        form = QFormLayout(box)
+        for key, label in [("ABS", "ABS"), ("TRACTION_CONTROL", "Traction control")]:
+            cb = QComboBox()
+            cb.addItems(["Off", "Factory (car default)", "On"])
+            self.assist[key] = cb
+            form.addRow(label + ":", cb)
+        self.assist["STABILITY_CONTROL"] = QSpinBox(minimum=0, maximum=100, suffix=" %")
+        form.addRow("Stability control:", self.assist["STABILITY_CONTROL"])
+        self.assist["DAMAGE"] = QSpinBox(minimum=0, maximum=100, suffix=" %")
+        form.addRow("Damage:", self.assist["DAMAGE"])
+        for key, label in [("AUTO_SHIFTER", "Automatic gearbox"), ("AUTO_CLUTCH", "Auto clutch"),
+                           ("AUTO_BLIP", "Auto throttle blip"), ("IDEAL_LINE", "Ideal line"),
+                           ("FUEL_RATE", "Fuel consumption"), ("TYRE_WEAR", "Tyre wear"),
+                           ("TYRE_BLANKETS", "Tyre blankets (warm tyres)"),
+                           ("SLIPSTREAM", "Slipstream")]:
+            self.assist[key] = QCheckBox(label)
+            form.addRow(self.assist[key])
+        lay.addWidget(box)
+        lay.addStretch()
+        self.set_assists(vals)
+        return w
+
+    def set_assists(self, vals):
+        for k, wdg in self.assist.items():
+            v = int(vals.get(k, 0))
+            if isinstance(wdg, QComboBox):
+                wdg.setCurrentIndex(max(0, min(2, v)))
+            elif isinstance(wdg, QSpinBox):
+                wdg.setValue(v)
+            else:
+                wdg.setChecked(bool(v))
+
+    def get_assists(self):
+        out = {}
+        for k, wdg in self.assist.items():
+            if isinstance(wdg, QComboBox):
+                out[k] = wdg.currentIndex()
+            elif isinstance(wdg, QSpinBox):
+                out[k] = wdg.value()
+            else:
+                out[k] = int(wdg.isChecked())
+        return out
+
+    # --- state ---
+    def mode(self):
+        b = self.modes.checkedButton()
+        return b.property("mode") if b else "practice"
+
+    def tod_text(self):
+        h = self.tod.value() / 2
+        return f"{int(h):02d}:{'30' if h % 1 else '00'}"
+
+    def car_changed(self):
+        car = self.car_grid.current()
+        self.skin.blockSignals(True)
+        self.skin.clear()
+        if car:
+            self.skin.addItems(ac.skins(car))
+        self.skin.blockSignals(False)
+        self.skin_changed()
+
+    def skin_changed(self):
+        car, skin = self.car_grid.current(), self.skin.currentText()
+        if car and skin:
+            self.skin_img.setPixmap(thumb(skin_preview(car, skin), QSize(560, 315)))
+        self.refresh()
+
+    def refresh(self):
+        track = self.track_grid.current()
+        race = self.mode() == "race"
+        # Grid size is limited by the track's pit boxes (same rule as ac-race)
+        self.ai.setMaximum(max(1, min(self.pits.get(track, 2) - 1, 23)))
+        for wdg in (self.ai, self.laps, self.ai_level):
+            wdg.setEnabled(race)
+        self.tod_lbl.setText(self.tod_text())
+        t = self.track_grid.list.currentItem()
+        c = self.car_grid.list.currentItem()
+        self.summary.setText(
+            f"<b>{t.text() if t else '—'}</b> · <b>{c.text() if c else '—'}</b> · "
+            f"{self.modes.checkedButton().text() if self.modes.checkedButton() else ''}"
+            + (f" · {self.ai.value()} AI @ {self.ai_level.value()}% · {self.laps.value()} laps"
+               if race else "")
+            + f" · {self.weather.currentText().split('_', 1)[-1].replace('_', ' ')}"
+              f" · {self.tod_text()} · {self.temp.value()} °C")
+
+    def race_ini(self, track, car, mode, n_ai):
+        s = ac.build_race_ini(track, car, mode, n_ai, self.laps.value(), self.skin.currentText())
+        lvl = self.ai_level.value()
+        s = re.sub(r"AI_LEVEL=\d+", lambda m: f"AI_LEVEL={min(100, lvl + m.start() % 5 - 2)}", s)
+        s = re.sub(r"\[RACE\](.*?)AI_LEVEL=\d+", lambda m: m.group(0).rsplit("=", 1)[0] + f"={lvl}",
+                   s, count=1, flags=re.S)
+        sun = int((self.tod.value() / 2 - 13) * 16)
+        s = re.sub(r"SUN_ANGLE=-?\d+", f"SUN_ANGLE={sun}", s)
+        s = re.sub(r"AMBIENT=\d+", f"AMBIENT={self.temp.value()}", s)
+        s = re.sub(r"ROAD=\d+", f"ROAD={self.temp.value() + 6}", s)
+        s = re.sub(r"(\[WEATHER\]\r\nNAME=)[^\r\n]*", lambda m: m.group(1) + self.weather.currentText(), s)
+        return s
+
+    def write_assists(self):
+        p = ac.USERCFG / "assists.ini"
+        if p.exists() and not list(ac.USERCFG.glob("assists.ini.bak-*")):
+            p.with_name(f"assists.ini.bak-{time.strftime('%Y%m%d-%H%M%S')}").write_bytes(p.read_bytes())
+        a = self.get_assists()
+        body = "[ASSISTS]\r\n" + "".join(f"{k}={a[k]}\r\n" for k in ASSIST_KEYS if k != "DAMAGE")
+        body += f"VISUALDAMAGE={int(a['DAMAGE'] > 0)}\r\nDAMAGE={a['DAMAGE']}\r\nAUTO_BRAKE=0\r\n"
+        p.write_text(body, encoding="utf-8")
+
+    def launch(self):
+        track, car = self.track_grid.current(), self.car_grid.current()
+        if not (track and car):
+            self.tabs.setCurrentIndex(0 if not track else 1)
+            return
+        mode = self.mode()
+        n_ai = self.ai.value() if mode == "race" else 0
+        ac.USERCFG.mkdir(parents=True, exist_ok=True)
+        (ac.USERCFG / "race.ini").write_text(self.race_ini(track, car, mode, n_ai), encoding="utf-8")
+        self.write_assists()
+        STATE.parent.mkdir(parents=True, exist_ok=True)
+        STATE.write_text(json.dumps({
+            "track": track, "car": car, "skin": self.skin.currentText(), "mode": mode,
+            "ai": self.ai.value(), "ai_level": self.ai_level.value(), "laps": self.laps.value(),
+            "weather": self.weather.currentText(), "tod": self.tod.value(),
+            "temp": self.temp.value(), "assists": self.get_assists()}, indent=1))
+        if not self.wrapped:  # started from menu: let Steam start the game, wrapper skips the window
+            SKIP_ONCE.parent.mkdir(parents=True, exist_ok=True)
+            SKIP_ONCE.touch()
+            subprocess.Popen(["xdg-open", f"steam://rungameid/{ac.APPID}"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.started = True
+        self.close()
+
+    @staticmethod
+    def load_state():
+        try:
+            return json.loads(STATE.read_text())
+        except Exception:
+            return {}
+
+
+if __name__ == "__main__":
+    ac.require_game()
+    app = QApplication(sys.argv)
+    app.setDesktopFileName("ac-race")
+    app.setWindowIcon(QIcon(ICON))
+    w = Main(wrapped="--pick" in sys.argv)
+    w.started = False
+    w.show()
+    app.exec()
+    sys.exit(0 if w.started else 1)   # 1 = window closed without Start → game not started
