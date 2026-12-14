@@ -1,5 +1,7 @@
 # ac-race-launcher
 
+[![tests](https://github.com/onepunchconsulting-art/ac-race-launcher/actions/workflows/tests.yml/badge.svg)](https://github.com/onepunchconsulting-art/ac-race-launcher/actions/workflows/tests.yml)
+
 A small race configurator for **Assetto Corsa on Linux (Steam + Proton)**, for people whose stock
 launcher does not start.
 
