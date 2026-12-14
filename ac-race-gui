@@ -81,7 +81,7 @@ if len(sys.argv) > 1 and sys.argv[1] == "--wrap":
 # ---------- GUI ----------
 from PyQt6.QtCore import QSize, Qt, QTimer
 from PyQt6.QtGui import QColor, QIcon, QPainter, QImageReader, QKeySequence, QPixmap, QShortcut
-from PyQt6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QFormLayout,
+from PyQt6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout,
                              QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
                              QListWidgetItem, QPushButton, QRadioButton, QSlider, QSpinBox,
                              QTabWidget, QVBoxLayout, QWidget)
@@ -130,6 +130,13 @@ def skin_preview(car, skin):
 def weathers():
     d = ac.CONTENT / "weather"
     return sorted(p.name for p in d.iterdir() if p.is_dir()) if d.is_dir() else ["4_mid_clear"]
+
+
+def _num(v):
+    try:
+        return round(float(v), 4)
+    except (TypeError, ValueError):
+        return v
 
 
 class Grid(QWidget):
@@ -210,6 +217,7 @@ class Main(QWidget):
         self.tabs.addTab(self.car_grid, "2  Car")
         self.tabs.addTab(self.session_tab(last), "3  Session")
         self.tabs.addTab(self.assists_tab(last), "4  Assists")
+        self.tabs.addTab(self.controls_tab(), "5  Controls")
 
         self.summary = QLabel()
         start = QPushButton(QIcon(ICON), "  Start race")
@@ -342,6 +350,132 @@ class Main(QWidget):
                 out[k] = int(wdg.isChecked())
         return out
 
+
+    # --- controls (read from and written back to the game's own controls.ini) ---
+    PAD = [  # key in [X360], label, min, max, step, tooltip
+        ("STEER_SPEED", "Steering speed", 0.05, 1, 0.05, "How fast the wheel follows the stick"),
+        ("STEER_GAMMA", "Steering gamma", 1, 3, 0.1, "Higher = calmer around the centre"),
+        ("STEER_FILTER", "Steering filter", 0, 1, 0.05, "Smoothing; higher = softer, more lag"),
+        ("STEER_DEADZONE", "Stick deadzone", 0, 0.5, 0.01, "Stick travel ignored around the centre"),
+        ("SPEED_SENSITIVITY", "Speed sensitivity", 0, 1, 0.05, "Less steering lock at high speed"),
+        ("RUMBLE_INTENSITY", "Rumble", 0, 1, 0.05, "Vibration strength"),
+    ]
+    KB = [  # key in [KEYBOARD]
+        ("STEERING_SPEED", "Key steering speed", 0.5, 4, 0.05, "How fast arrow keys turn the wheel"),
+        ("MOUSE_SPEED", "Mouse sensitivity", 0.01, 1, 0.01, "Mouse steering sensitivity"),
+    ]
+
+    def controls_tab(self):
+        self.ctl_path = ac.USERCFG / "controls.ini"
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        if not self.ctl_path.is_file():
+            lay.addWidget(QLabel("No controls.ini yet: start the game once from Steam, then "
+                                 "settings appear here."))
+            self.ctl = None
+            return w
+        # newline="" keeps the file's CRLF line endings exactly as they are
+        with open(self.ctl_path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+            self.ctl = f.read()
+        get = lambda sec, key, d: ac.ini_get(self.ctl, sec, key, d)
+
+        dev = QGroupBox("Device")
+        dl = QVBoxLayout(dev)
+        self.devices = QButtonGroup(self)
+        wheel_bound = get("STEER", "JOY", "-1") not in ("-1", "")
+        for i, (key, label) in enumerate([
+                ("X360", "Gamepad (Xbox-style; PlayStation pads via Steam Input)"),
+                ("KEYBOARD", "Keyboard and mouse"),
+                ("WHEEL", "Steering wheel" + ("" if wheel_bound else
+                                              "  (no wheel bound in controls.ini yet)"))]):
+            b = QRadioButton(label)
+            b.setProperty("dev", key)
+            b.setEnabled(key != "WHEEL" or wheel_bound)
+            b.setChecked(get("HEADER", "INPUT_METHOD", "KEYBOARD") == key)
+            self.devices.addButton(b, i)
+            dl.addWidget(b)
+        self.combine = QCheckBox("Keyboard also works next to the pad/wheel (your key bindings)")
+        self.combine.setChecked(get("ADVANCED", "COMBINE_WITH_KEYBOARD_CONTROL", "0") == "1")
+        dl.addWidget(self.combine)
+        lay.addWidget(dev)
+
+        def spin(sec, key, lo, hi, step, tip, default):
+            sb = QDoubleSpinBox(minimum=lo, maximum=hi, singleStep=step, decimals=2, toolTip=tip)
+            sb.setValue(float(get(sec, key, default) or default))
+            sb.setProperty("ini", (sec, key))
+            return sb
+
+        self.pad_box = QGroupBox("Gamepad")
+        pf = QFormLayout(self.pad_box)
+        self.stick = QComboBox()
+        self.stick.addItems(["LEFT", "RIGHT"])
+        self.stick.setCurrentText(get("X360", "STEER_THUMB", "LEFT"))
+        pf.addRow("Steering stick:", self.stick)
+        self.ctl_spins = []
+        for key, label, lo, hi, step, tip in self.PAD:
+            sb = spin("X360", key, lo, hi, step, tip, "0")
+            self.ctl_spins.append(sb)
+            pf.addRow(label + ":", sb)
+        lay.addWidget(self.pad_box)
+
+        self.kb_box = QGroupBox("Keyboard and mouse")
+        kf = QFormLayout(self.kb_box)
+        self.mouse_steer = QCheckBox("Steer with the mouse")
+        self.mouse_steer.setChecked(get("KEYBOARD", "MOUSE_STEER", "0") == "1")
+        self.mouse_pedals = QCheckBox("Mouse buttons = throttle / brake")
+        self.mouse_pedals.setChecked(get("KEYBOARD", "MOUSE_ACCELERATOR_BRAKE", "0") == "1")
+        kf.addRow(self.mouse_steer)
+        kf.addRow(self.mouse_pedals)
+        for key, label, lo, hi, step, tip in self.KB:
+            sb = spin("KEYBOARD", key, lo, hi, step, tip, "1")
+            self.ctl_spins.append(sb)
+            kf.addRow(label + ":", sb)
+        lay.addWidget(self.kb_box)
+        lay.addWidget(QLabel("<i>Key bindings, wheel axes and force feedback are kept as they are "
+                             "in controls.ini.</i>"))
+        lay.addStretch()
+        self.devices.idToggled.connect(lambda *_: self.controls_enable())
+        self.combine.toggled.connect(lambda *_: self.controls_enable())
+        self.controls_enable()
+        return w
+
+    def controls_enable(self):
+        d = self.devices.checkedButton().property("dev") if self.devices.checkedButton() else ""
+        self.pad_box.setEnabled(d == "X360")
+        self.kb_box.setEnabled(d == "KEYBOARD" or self.combine.isChecked())
+
+    def write_controls(self):
+        """Write only values that really changed, so the rest of controls.ini stays untouched."""
+        if self.ctl is None:
+            return
+        get = lambda sec, key: ac.ini_get(self.ctl, sec, key)
+        want = {}
+
+        def put(sec, key, val, numeric=False):
+            old = get(sec, key)
+            same = (old is not None and numeric and _num(old) == _num(val)) or old == val
+            if not same:
+                want.setdefault(sec, {})[key] = val
+
+        b = self.devices.checkedButton()
+        if b:
+            put("HEADER", "INPUT_METHOD", b.property("dev"))
+        put("ADVANCED", "COMBINE_WITH_KEYBOARD_CONTROL", str(int(self.combine.isChecked())))
+        put("X360", "STEER_THUMB", self.stick.currentText())
+        put("KEYBOARD", "MOUSE_STEER", str(int(self.mouse_steer.isChecked())))
+        put("KEYBOARD", "MOUSE_ACCELERATOR_BRAKE", str(int(self.mouse_pedals.isChecked())))
+        for sb in self.ctl_spins:
+            sec, key = sb.property("ini")
+            put(sec, key, f"{sb.value():g}", numeric=True)
+        if not want:
+            return
+        bak = self.ctl_path.with_name(f"controls.ini.bak-{time.strftime('%Y%m%d')}")
+        if not bak.exists():                     # one backup per day is enough
+            bak.write_bytes(self.ctl_path.read_bytes())
+        self.ctl = ac.ini_set(self.ctl, want)
+        with open(self.ctl_path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+            f.write(self.ctl)
+
     # --- state ---
     def mode(self):
         b = self.modes.checkedButton()
@@ -416,6 +550,7 @@ class Main(QWidget):
         ac.USERCFG.mkdir(parents=True, exist_ok=True)
         (ac.USERCFG / "race.ini").write_text(self.race_ini(track, car, mode, n_ai), encoding="utf-8")
         self.write_assists()
+        self.write_controls()
         STATE.parent.mkdir(parents=True, exist_ok=True)
         STATE.write_text(json.dumps({
             "track": track, "car": car, "skin": self.skin.currentText(), "mode": mode,

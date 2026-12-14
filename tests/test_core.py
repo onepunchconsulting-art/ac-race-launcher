@@ -88,6 +88,34 @@ class Core(unittest.TestCase):
         self.assertNotIn("\n", s.replace("\r\n", ""))
 
 
+class Ini(unittest.TestCase):
+    """controls.ini is edited in place: only the named values may change."""
+    TEXT = ("\r\n[HEADER]\r\nINPUT_METHOD=X360\r\n\r\n[KEYBOARD]\r\nGAS=0x26 ; Up \r\n"
+            "MOUSE_STEER=0\r\n\r\n[X360]\r\nSTEER_GAMMA=2.0\r\n")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ac = load(*make_game(self.tmp.name))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_get_strips_comment(self):
+        self.assertEqual(self.ac.ini_get(self.TEXT, "KEYBOARD", "GAS"), "0x26")
+        self.assertIsNone(self.ac.ini_get(self.TEXT, "KEYBOARD", "NOPE"))
+
+    def test_no_change_is_byte_identical(self):
+        self.assertEqual(self.ac.ini_set(self.TEXT, {}), self.TEXT)
+
+    def test_set_keeps_comments_crlf_and_other_keys(self):
+        out = self.ac.ini_set(self.TEXT, {"HEADER": {"INPUT_METHOD": "KEYBOARD"},
+                                          "KEYBOARD": {"GAS": "0x57"},
+                                          "X360": {"RUMBLE_INTENSITY": "0.5"}})
+        self.assertEqual(out, "\r\n[HEADER]\r\nINPUT_METHOD=KEYBOARD\r\n\r\n[KEYBOARD]\r\n"
+                              "GAS=0x57 ; Up \r\nMOUSE_STEER=0\r\n\r\n[X360]\r\n"
+                              "STEER_GAMMA=2.0\r\nRUMBLE_INTENSITY=0.5\r\n")
+
+
 class Wrapper(unittest.TestCase):
     """--wrap must swap the stock launcher for acs.exe and keep the rest of Steam's command."""
 

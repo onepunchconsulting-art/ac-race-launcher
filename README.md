@@ -24,6 +24,7 @@ Press **Play** in Steam. A window opens before the game, where you pick:
 | **Car** | Picture grid of every car (mods included). Type to filter (`ferrari`, `gt3`…). |
 | **Session** | Practice / Hotlap / Race vs AI, opponents (limited by the track's pit boxes), AI strength, laps, weather, time of day, air temperature, your skin (with preview) |
 | **Assists** | Rookie / Gamer / Pro presets, plus ABS, TC, stability, gearbox, clutch, ideal line, damage, fuel, tyre wear, blankets, slipstream |
+| **Controls** | Device: gamepad / keyboard + mouse / wheel (wheel only once one is bound), keyboard next to the pad, stick and steering feel (speed, gamma, filter, deadzone, speed sensitivity, rumble), mouse steering and sensitivity |
 
 **Start race** writes `race.ini` and `assists.ini` into the game's Proton prefix, then starts `acs.exe`
 in place of the stock launcher, through Steam's own command, so the overlay, Proton version and
@@ -72,9 +73,13 @@ All in the Proton prefix, `…/compatdata/244210/pfx/drive_c/users/steamuser/Doc
 
 - `race.ini`: rewritten on every start (that is how `acs.exe` gets its session)
 - `assists.ini`: on first write the old file is kept as `assists.ini.bak-<time>`
+- `controls.ini`: edited in place. Only the values you change in the Controls tab are touched;
+  key bindings, wheel axes, force feedback and the file's line endings stay as they are. One backup
+  per day, `controls.ini.bak-<date>`.
 
-And `~/.config/ac-race/last.json` for your last choice. Video and controls settings are not touched;
-edit `video.ini` and `controls.ini` in the same folder.
+And `~/.config/ac-race/last.json` for your last choice. Video settings are not touched; edit
+`video.ini` in the same folder. Binding keys, buttons or a wheel is not done here yet: edit
+`controls.ini` or bind them once on a system where the stock launcher works.
 
 ## Troubleshooting
 

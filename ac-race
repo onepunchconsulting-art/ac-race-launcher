@@ -153,6 +153,59 @@ def build_race_ini(track_key, car, mode, n_ai=0, laps=5, skin=None):
     return "".join(s).replace("\n", "\r\n")
 
 
+def ini_get(text, section, key, default=None):
+    """Value of KEY in [SECTION] of a Kunos ini (inline '; comments' stripped)."""
+    sec = None
+    for line in text.splitlines():
+        t = line.strip()
+        if t.startswith("[") and t.endswith("]"):
+            sec = t[1:-1]
+        elif sec == section and "=" in t:
+            k, v = t.split("=", 1)
+            if k.strip() == key:
+                return v.split(";", 1)[0].strip()
+    return default
+
+
+def ini_set(text, values):
+    """Set {section: {key: value}} in ini text, keeping everything else byte for byte:
+    other keys, comments after values, key order and the file's line endings."""
+    nl = "\r\n" if "\r\n" in text else "\n"
+    lines = text.split(nl)
+    todo = {s: dict(kv) for s, kv in values.items()}
+    out, sec = [], None
+
+    def flush(section):
+        # keys the section did not have yet go after its last key, before the blank gap
+        gap = 0
+        while out and out[-1].strip() == "":
+            out.pop(); gap += 1
+        out.extend(f"{k}={v}" for k, v in todo.pop(section, {}).items())
+        out.extend([""] * gap)
+
+    for line in lines:
+        t = line.strip()
+        if t.startswith("[") and t.endswith("]"):
+            if sec in todo:
+                flush(sec)
+            sec = t[1:-1]
+        elif sec in todo and "=" in t:
+            k, rest = line.split("=", 1)
+            if k.strip() in todo[sec]:
+                comment = rest[len(rest.split(";", 1)[0]):] if ";" in rest else ""
+                out.append(f"{k}={todo[sec].pop(k.strip())}{(' ' + comment.lstrip()) if comment else ''}")
+                continue
+        out.append(line)
+    if sec in todo:
+        flush(sec)
+    for section in list(todo):                 # sections that did not exist at all
+        while out and out[-1].strip() == "":
+            out.pop()
+        out += ["", f"[{section}]"]
+        flush(section)
+    return nl.join(out)
+
+
 def kd(*args):
     r = subprocess.run(["kdialog", "--title", "AC Race", *args], capture_output=True, text=True)
     if r.returncode != 0:
